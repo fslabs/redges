@@ -107,11 +107,35 @@ pub struct Redge<R: RedgeContainers> {
 impl<R: RedgeContainers> Redge<R> {
     /// Construct a new radial edge. The only mandatory input is `vert_data`. `edge_data` and
     /// `face_data` can be `()` to mark them as "empty". And `faces` can be an empty iterator.
+    ///
+    /// Faces with exactly the same vertex set as a prior face are silently skipped, so the
+    /// resulting face ids may not line up with the input order. Use [`Redge::new_raw`] to avoid
+    /// that.
     pub fn new(
         vert_data: R::VertContainer,
         edge_data: R::EdgeContainer,
         face_data: R::FaceContainer,
         faces: impl Iterator<Item = impl Iterator<Item = usize>>,
+    ) -> Self {
+        Self::new_impl(vert_data, edge_data, face_data, faces, true)
+    }
+
+    /// Like [`Redge::new`], but doesn't try to be smart about cleaning up geometry.
+    pub fn new_raw(
+        vert_data: R::VertContainer,
+        edge_data: R::EdgeContainer,
+        face_data: R::FaceContainer,
+        faces: impl Iterator<Item = impl Iterator<Item = usize>>,
+    ) -> Self {
+        Self::new_impl(vert_data, edge_data, face_data, faces, false)
+    }
+
+    fn new_impl(
+        vert_data: R::VertContainer,
+        edge_data: R::EdgeContainer,
+        face_data: R::FaceContainer,
+        faces: impl Iterator<Item = impl Iterator<Item = usize>>,
+        skip_duplicate_faces: bool,
     ) -> Self {
         // 1. Initialize the setup structures.
         let mut edge_index_map = BTreeMap::<[usize; 2], usize>::new();
@@ -135,7 +159,7 @@ impl<R: RedgeContainers> Redge<R> {
             // This is all sorts of annoying to deal with.
             let mut face_key = face_vertices.clone();
             face_key.sort();
-            if !seen_faces.insert(face_key) {
+            if skip_duplicate_faces && !seen_faces.insert(face_key) {
                 continue;
             }
 
@@ -302,7 +326,7 @@ impl<R: RedgeContainers> Redge<R> {
         self.faces_meta.len()
     }
     /// Iterate over each vertex and create a topological handle for queries and operations.
-    pub fn meta_verts(&self) -> impl Iterator<Item = VertHandle<R>> {
+    pub fn meta_verts(&self) -> impl Iterator<Item = VertHandle<'_, R>> {
         self.verts_meta.iter().filter_map(|v| {
             if v.is_active {
                 Some(self.vert_handle(v.id))
@@ -312,7 +336,7 @@ impl<R: RedgeContainers> Redge<R> {
         })
     }
     /// Iterate over each edge and create a topological handle for queries and operations.
-    pub fn meta_edges(&self) -> impl Iterator<Item = EdgeHandle<R>> {
+    pub fn meta_edges(&self) -> impl Iterator<Item = EdgeHandle<'_, R>> {
         self.edges_meta.iter().filter_map(|e| {
             if e.is_active {
                 Some(self.edge_handle(e.id))
@@ -322,7 +346,7 @@ impl<R: RedgeContainers> Redge<R> {
         })
     }
     /// Iterate over each half edge and create a topological handle for queries and operations.
-    pub fn meta_hedges(&self) -> impl Iterator<Item = HedgeHandle<R>> {
+    pub fn meta_hedges(&self) -> impl Iterator<Item = HedgeHandle<'_, R>> {
         self.hedges_meta.iter().filter_map(|e| {
             if e.is_active {
                 Some(self.hedge_handle(e.id))
@@ -332,7 +356,7 @@ impl<R: RedgeContainers> Redge<R> {
         })
     }
     /// Iterate over each face and create a topological handle for queries and operations.
-    pub fn meta_faces(&self) -> impl Iterator<Item = FaceHandle<R>> {
+    pub fn meta_faces(&self) -> impl Iterator<Item = FaceHandle<'_, R>> {
         self.faces_meta.iter().filter_map(|f| {
             if f.is_active {
                 Some(self.face_handle(f.id))
@@ -1170,5 +1194,124 @@ mod tests {
 
         let (vs, fs, _) = redge.to_face_list();
         ObjData::export(&(&vs, &fs), "out/triple_triangle.obj");
+    }
+
+    fn two_regions_sharing_a_triangle() -> Vec<[usize; 3]> {
+        // Triangle (0, 1, 2) is emitted by both regions, then each region has one more triangle.
+        vec![[0, 1, 2], [0, 1, 2], [2, 1, 3], [0, 2, 4]]
+    }
+
+    #[test]
+    fn new_drops_duplicate_faces() {
+        let verts = vec![Vector3::<f64>::zeros(); 5];
+        let faces = two_regions_sharing_a_triangle();
+        let redge = Redge::<(_, (), ())>::new(
+            verts,
+            (),
+            (),
+            faces.iter().map(|f| f.iter().copied()),
+        );
+        assert_eq!(redge.face_count(), 3);
+    }
+
+    #[test]
+    fn new_raw_preserves_face_ids() {
+        let verts = vec![Vector3::<f64>::zeros(); 5];
+        let faces = two_regions_sharing_a_triangle();
+        let redge = Redge::<(_, (), ())>::new_raw(
+            verts,
+            (),
+            (),
+            faces.iter().map(|f| f.iter().copied()),
+        );
+        assert_eq!(redge.face_count(), 4);
+        // Face i must be the i-th input face.
+        for (i, expected) in faces.iter().enumerate() {
+            let mut got: Vec<usize> = redge
+                .face_handle(FaceId(i))
+                .vertices()
+                .map(|v| v.id().to_index())
+                .collect();
+            got.sort();
+            let mut expected = expected.to_vec();
+            expected.sort();
+            assert_eq!(got, expected, "face {i}");
+        }
+        // The shared edge (0, 1) is used by both copies plus nothing else: 2 faces in its loop.
+        let edge_01 = redge
+            .meta_edges()
+            .find(|e| {
+                let mut v = e.vertex_ids().map(|v| v.to_index());
+                v.sort();
+                v == [0, 1]
+            })
+            .unwrap();
+        assert_eq!(edge_01.hedge().radial_loop().count(), 2);
+        // The edge (0, 2) is used by both copies and the third triangle: 3 faces.
+        let edge_02 = redge
+            .meta_edges()
+            .find(|e| {
+                let mut v = e.vertex_ids().map(|v| v.to_index());
+                v.sort();
+                v == [0, 2]
+            })
+            .unwrap();
+        assert_eq!(edge_02.hedge().radial_loop().count(), 3);
+    }
+
+    fn manifold_flags(num_verts: usize, faces: &[[usize; 3]], raw: bool) -> Vec<bool> {
+        let verts = vec![Vector3::<f64>::zeros(); num_verts];
+        let iter = faces.iter().map(|f| f.iter().copied());
+        let redge = if raw {
+            Redge::<(_, (), ())>::new_raw(verts, (), (), iter)
+        } else {
+            Redge::<(_, (), ())>::new(verts, (), (), iter)
+        };
+        (0..num_verts)
+            .map(|v| redge.vert_handle(VertId(v)).is_manifold())
+            .collect()
+    }
+
+    #[test]
+    fn is_manifold_on_a_closed_surface_and_an_open_fan() {
+        // A tetrahedron: every vertex has a closed fan.
+        let tet = [[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]];
+        assert_eq!(manifold_flags(4, &tet, false), vec![true; 4]);
+
+        // Two triangles sharing an edge: all four vertices lie on the boundary of one open fan.
+        let strip = [[0, 1, 2], [2, 1, 3]];
+        assert_eq!(manifold_flags(4, &strip, false), vec![true; 4]);
+    }
+
+    #[test]
+    fn is_manifold_is_false_for_a_bowtie_vertex() {
+        // Two triangles that only meet at vertex 0.
+        let bowtie = [[0, 1, 2], [0, 3, 4]];
+        let flags = manifold_flags(5, &bowtie, false);
+        assert_eq!(flags, vec![false, true, true, true, true]);
+    }
+
+    #[test]
+    fn is_manifold_is_false_around_an_edge_shared_by_three_faces() {
+        // Three pages of a book around edge (0, 1).
+        let book = [[0, 1, 2], [0, 1, 3], [0, 1, 4]];
+        let flags = manifold_flags(5, &book, false);
+        assert_eq!(flags, vec![false, false, true, true, true]);
+    }
+
+    #[test]
+    fn is_manifold_is_false_where_a_duplicated_face_meets_another_face() {
+        // Faces 0 and 1 are the same triangle (as on the shared boundary of two regions), and
+        // face 2 hangs off edge (0, 2), which now has three faces.
+        let faces = [[0, 1, 2], [0, 1, 2], [0, 2, 3]];
+        let flags = manifold_flags(4, &faces, true);
+        assert_eq!(flags, vec![false, true, false, true]);
+    }
+
+    #[test]
+    fn is_manifold_is_false_for_an_isolated_vertex() {
+        // Vertex 3 isn't used by any face.
+        let flags = manifold_flags(4, &[[0, 1, 2]], false);
+        assert_eq!(flags, vec![true, true, true, false]);
     }
 }

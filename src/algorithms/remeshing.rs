@@ -334,7 +334,8 @@ where
         let post_min_angle = smallest_angle(o1.clone(), o2.clone(), v1.clone())
             .min(smallest_angle(o1, o2, v2.clone()));
 
-        if S::from(post_min_angle).unwrap() < minimum_angle {
+        // Written so that a NaN angle (zero length edge) skips the flip.
+        if !(S::from(post_min_angle).unwrap() >= minimum_angle) {
             continue;
         }
 
