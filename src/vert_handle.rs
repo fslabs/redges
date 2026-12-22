@@ -6,7 +6,8 @@ use crate::iterators::{
     VertIncidentFacesIterator, VertManifoldIncidentFacesIterator, VertexLinkEdgesIter,
     VertexStarEdgesIter, VertexStarVerticesIter,
 };
-use crate::EdgeId;
+use crate::{EdgeId, FaceId};
+use std::collections::{HashMap, HashSet};
 use crate::{container_trait::PrimitiveContainer, Redge, VertId, VertMetaData};
 /// Topology handle around a vertex.
 pub struct VertHandle<'r, R: RedgeContainers> {
@@ -101,5 +102,56 @@ impl<'r, R: RedgeContainers> VertHandle<'r, R> {
     /// Count the number of edges in the boundary that share this vertex.
     pub fn count_incident_boundary_edges(&self) -> usize {
         self.star_edges().filter(|e| e.is_boundary()).count()
+    }
+
+    /// Is this vertex locally manifold, i.e. do its incident faces form a single fan (or a single
+    /// open fan, on a boundary)?
+    ///
+    /// Two faces around the vertex are connected when they share an edge that touches the vertex
+    /// and that edge has exactly two incident faces. The vertex is manifold when all of its
+    /// incident faces end up in one connected group. Faces that only meet at the vertex end up in
+    /// different groups, so such vertices are not manifold. A vertex on an edge with three or more
+    /// faces (including duplicated faces) or on an edge with no faces is not manifold either, and
+    /// neither is an isolated vertex with no faces.
+    pub fn is_manifold(&self) -> bool {
+        // Faces connected to each incident face across a manifold edge in the star.
+        let mut connected: HashMap<FaceId, Vec<FaceId>> = HashMap::new();
+        for face in self.incident_faces() {
+            connected.entry(face.id()).or_default();
+        }
+        for edge in self.star_edges() {
+            // If there's no hedge attached to the edge then we have floating edge with no faces.
+            if !edge.has_hedge() {
+                return false;
+            }
+            let faces: Vec<FaceId> = edge.hedge().radial_loop().map(|h| h.face().id()).collect();
+            match faces[..] {
+                // A boundary edge: nothing to connect.
+                [] | [_] => {}
+                [a, b] => {
+                    connected.entry(a).or_default().push(b);
+                    connected.entry(b).or_default().push(a);
+                }
+                // An edge with three or more faces is non-manifold, and so is every vertex on it.
+                _ => return false,
+            }
+        }
+
+        // Every face must be reachable from any one of them. Flood fill once from an arbitrary
+        // face and compare against the number of incident faces.
+        // An isolated vertex isn't part of any surface.
+        let Some(&start) = connected.keys().next() else {
+            return false;
+        };
+        let mut seen: HashSet<FaceId> = HashSet::from([start]);
+        let mut stack = vec![start];
+        while let Some(face) = stack.pop() {
+            for &next in &connected[&face] {
+                if seen.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        seen.len() == connected.len()
     }
 }
